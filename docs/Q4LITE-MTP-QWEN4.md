@@ -5,6 +5,10 @@ This branch carries a working set of changes on top of upstream **Strata v0.2.25
 ("nextn") drafter run correctly on the **q4_lite** compiled geometry
 (2048-wide trunk, 40 layers, 256 experts) on a **Radeon 8060S (gfx1151, Windows, HIP)**.
 
+> Validated setup on the target hardware — AMD Ryzen AI Max+ 395, its 96 GB UMA carve-out,
+> toolchain, model pipeline and troubleshooting — is documented end to end in
+> [AMD-395-GFX1151.md](AMD-395-GFX1151.md) ([中文](AMD-395-GFX1151.zh-CN.md)).
+
 ## Root cause of the dead MTP drafts
 
 `engine/src/kernels/cuda/rdna_gr.cu` (the Wave32 DPP hyper-connection read) was written for
@@ -42,6 +46,7 @@ Result on one 8060S (128 GB UMA, int8 KV, 256K context):
 | `terminal/tools/make_profile.py` | parameterized layer count (`--n-layer`; upstream default 48, use 40 for q4_lite) |
 | `engine/src/core/mtp.cpp` | `STRATA_MTP_STAGE_DUMP=<file>`: one-shot capture of the draft layer's stage buffers, with a text segment table (measurement only; inert otherwise) |
 | `engine/src/program/generate.cpp` | `STRATA_MTP_TOKTRACE=<file>` and `STRATA_MTP_DUMP_R=<file>`: per-round draft/verifier traces (measurement only; inert otherwise) |
+| `terminal/tools/qwen4_split_gguf.py` | convert the Unsloth GGUF to the q4_lite layout: split the fused tensors, drop blk.40, block_count 41 -> 40 |
 | `terminal/tools/qwen4_mtp_rt.py` | build the drafter runtime dir (`dense.bin`, `experts.bin`) from Qwen4's in-file MTP block (blk.40) |
 | `terminal/tools/mtp_stage_ref.py` | CPU reference that walks a stage dump and prints the relative error of every stage |
 

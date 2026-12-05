@@ -24,8 +24,10 @@
 <p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
 
 > **This fork** carries the q4_lite / Qwen4-35B-A3B MTP drafter fix on top of v0.2.25 — see
-> [docs/Q4LITE-MTP-QWEN4.md](docs/Q4LITE-MTP-QWEN4.md) (branch `q4lite-mtp`). Upstream project:
-> [Niko1221/Strata](https://github.com/Niko1221/Strata).
+> [docs/Q4LITE-MTP-QWEN4.md](docs/Q4LITE-MTP-QWEN4.md) (branch `q4lite-mtp`).
+> Validated end-to-end on an AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151):
+> [docs/AMD-395-GFX1151.md](docs/AMD-395-GFX1151.md) · [中文](docs/AMD-395-GFX1151.zh-CN.md).
+> Upstream project: [Niko1221/Strata](https://github.com/Niko1221/Strata).
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
