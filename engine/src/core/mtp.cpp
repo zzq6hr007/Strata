@@ -1082,6 +1082,88 @@ struct MtpProf {
 };
 MtpProf g_mp;
 
+// STRATA_MTP_STAGE_DUMP=<file>: one-shot snapshot of the draft layer's stage buffers (measurement only).  The first
+// round graph captured carries a D2D copy of each stage into a staging slab; after that graph's first launch has been
+// synced, the slab is written out with a text segment table (parse and compare with tools/mtp_stage_ref.py).  Every
+// later replay of the same graph re-runs the copies (the file is only written once).
+struct MtpDump {
+    bool on = false;
+    bool rec = false;          // set only around the first capture_round's record_front/record_rest
+    bool have_graph = false;   // the copies are in a captured graph
+    bool wrote = false;
+    const char* path = nullptr;
+    uint8_t* d = nullptr;
+    size_t cap = 0, used = 0;
+    struct Seg {
+        char name[24];
+        uint64_t off, bytes;
+    };
+    std::vector<Seg> segs;
+    MtpDump() {
+        const char* e = std::getenv("STRATA_MTP_STAGE_DUMP");
+        if (e != nullptr && e[0] != '\0') {
+            on = true;
+            path = e;
+        }
+    }
+    void reserve(size_t bytes) {   // host side, before the capture begins (an allocation is illegal inside one)
+        if (!on || d != nullptr) return;
+        cap = bytes;
+        if (cudaMalloc((void**) &d, cap) != cudaSuccess) {
+            on = false;
+            d = nullptr;
+            (void) cudaGetLastError();
+        }
+    }
+    void stage(const char* name, const void* src, uint64_t bytes, cudaStream_t cs) {   // inside the capture
+        if (!on || !rec || d == nullptr || src == nullptr || bytes == 0) return;
+        const uint64_t off = (used + 255) & ~(uint64_t) 255;
+        if (off + bytes > cap) return;
+        if (cudaMemcpyAsync(d + off, src, (size_t) bytes, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+        Seg sg{};
+        std::snprintf(sg.name, sizeof sg.name, "%s", name);
+        sg.off = off;
+        sg.bytes = bytes;
+        segs.push_back(sg);
+        used = (size_t) (off + bytes);
+    }
+    // host, after the synced round: the slab holds that round's stages
+    void write_once(int64_t p, int a, int T, const int32_t* tokens, const int32_t* drafts, const float* probs, int n) {
+        if (!on || !have_graph || wrote) return;
+        wrote = true;
+        std::vector<uint8_t> h((size_t) used);
+        if (cudaMemcpy(h.data(), d, (size_t) used, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            std::fprintf(stderr, "strata mtp: stage dump: the slab copy failed\n");
+            (void) cudaGetLastError();
+            return;
+        }
+        FILE* f = std::fopen(path, "wb");
+        if (f == nullptr) {
+            std::fprintf(stderr, "strata mtp: stage dump: cannot open %s\n", path);
+            return;
+        }
+        std::fprintf(f, "strata mtp stage dump v1\nround T %d p %lld a %d n %d\n", T, (long long) p, a, n);
+        std::fprintf(f, "tokens %d", T);
+        for (int t = 0; t < T; ++t) std::fprintf(f, " %d", tokens[t]);
+        std::fprintf(f, "\ndrafts %d", n);
+        for (int j = 0; j < n; ++j) std::fprintf(f, " %d", drafts != nullptr ? drafts[j] : -1);
+        std::fprintf(f, "\nprobs %d", n);
+        for (int j = 0; j < n; ++j) std::fprintf(f, " %.9g", probs != nullptr ? probs[j] : 0.0f);
+        std::fprintf(f, "\nsegments %zu\n", segs.size());
+        for (const Seg& s : segs)
+            std::fprintf(f, "%s %llu %llu\n", s.name, (unsigned long long) s.off, (unsigned long long) s.bytes);
+        std::fprintf(f, "payload\n");
+        std::fwrite(h.data(), 1, h.size(), f);
+        std::fclose(f);
+        std::fprintf(stderr, "strata mtp: stage dump written to %s (%zu segments, %.2f MiB)\n", path, segs.size(),
+                     (double) h.size() / 1048576.0);
+    }
+};
+MtpDump g_sd;
+
 // STRATA_VERIFY_NODES=1 also lists the draft graphs' nodes (kernel names on HIP; counts on CUDA)
 void mtp_list_nodes(cudaGraph_t graph, const char* what) {
     if (std::getenv("STRATA_VERIFY_NODES") == nullptr || graph == nullptr) return;
@@ -1201,6 +1283,8 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         const WeightRef* we = wt_->find("token_embd.weight");
         if (!we) { err = "mtp: token_embd.weight is missing"; return false; }
         g_mp.stamp(0, cs);
+        g_sd.stage("tok", tok_, (uint64_t) T * 4, cs);
+        g_sd.stage("Rin", Rin_, (uint64_t) T * HC * N * 4, cs);
         if (const NativeEmbed* ne = native_embed()) {   // plan v0.3 P6: the GGUF-form table
             ne->gather_dev(tok_, T, emb_, cs);
         } else {
@@ -1211,19 +1295,25 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
                                  (uint64_t) (we->ne0 / (8 / we->code_bits)), (uint64_t) (we->ne0 / we->group_elems), emb_, cs);
         }
         native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
+        g_sd.stage("emb", emb_, (uint64_t) T * N * 4, cs);
+        g_sd.stage("en", en_, (uint64_t) T * N * 4, cs);
         native_quantize_q8_1(en_, xq_, (int) N, T, cs);
         native_mmvq(wt_fc_embedding, wp_fc_embedding, xq_, e2_, (int) N, (int) N, T, cs);
+        g_sd.stage("e2", e2_, (uint64_t) T * N * 4, cs);
         g_mp.stamp(1, cs);
         if (hnorm_stream_)   // --mtp-hnorm stream: one RMS per stream, each scaled by its slice of the weight
             native_qsa_rms_norm_grouped(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
         else
             native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
+        g_sd.stage("hn", hn_, (uint64_t) T * HC * N * 4, cs);
         for (int c0 = 0; c0 < T * HC; c0 += 8) {
             const int nc = (int) std::min<int64_t>(8, T * HC - c0);
             native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
             native_mmvq(wt_fc_hidden, wp_fc_hidden, xq_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
         }
+        g_sd.stage("h2", h2_, (uint64_t) T * HC * N * 4, cs);
         add_streams_broadcast(h2_, e2_, R_, N, (int) HC, T, cs);
+        g_sd.stage("R_attn", R_, (uint64_t) T * HC * N * 4, cs);
         g_mp.stamp(2, cs);
         // ---- the attention hyper-connection
         const bool qfuse_hc = mtp_qfuse_hc_on();
@@ -1243,8 +1333,12 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
             q8_attn = fused_gr_read_multi(fa, T, xn_, cs);
         }
         g_mp.stamp(3, cs);
+        g_sd.stage("xn_attn", xn_, (uint64_t) T * HC * N * 4, cs);
+        g_sd.stage("mixed_attn", mixed_, (uint64_t) T * N * 4, cs);
+        g_sd.stage("inj_attn", inj_, (uint64_t) T * HC * 4, cs);
         // ---- attention: K/V into the layer's own cache
         if (!q8_attn) native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
+        g_sd.stage("xq_kv", xq_, (uint64_t) strata::kernels::native_q8_1_bytes((int) N, (int) T), cs);
         native_mmvq(wt_k_proj, wp_k_proj, xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
         native_mmvq(wt_v_proj, wp_v_proj, xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
         // #783 PR-d (stuchapin909): the T tokens' K norm, K/V rotation and K/V append each run once over all T rows
@@ -1272,6 +1366,8 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
             fwht256_inplace_cuda(kcur_, (int64_t) T * NKV, cs);
             fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, cs);
         }
+        g_sd.stage("kcur", kcur_, (uint64_t) T * NKV * HD * 4, cs);
+        g_sd.stage("vcur", vcur_, (uint64_t) T * NKV * HD * 4, cs);
         // stored in the state's own format (#293 appended rotated INT8 K/V as Q4_0, into pools INT8 never has)
         if (!no_batch_kv && st_.kv_q4)
             kv_append_q4_steps(st_.k_q4, st_.v_q4, st_.page_table, step, 4, T, kcur_, vcur_, s, cs, &st_.host);
@@ -1325,6 +1421,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     try {
         // ---- dense attention over every cell
         native_mmvq(wt_q_proj, wp_q_proj, xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
+        g_sd.stage("qfull", qfull_, (uint64_t) T * NH * 2 * HD * 4, cs);
         // all T tokens' q rows at once (the rows of token t sit at pos[t * NH ..], so row r reads pos[r])
         if (fuse_nr) {
             native_qsa_rms_norm_rope(qfull_, (int) (2 * HD), f32("self_attn.q_norm.weight"), qcur_, (int) (T * NH),
@@ -1338,6 +1435,8 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             norm_rope(qcur_, f32("self_attn.q_norm.weight"), (int) (T * NH), (int) HD, pos, cs);
         }
         if (st_.kv_rot) fwht256_inplace_cuda(qcur_, (int64_t) T * NH, cs);
+        g_sd.stage("xq_q", xq_, (uint64_t) strata::kernels::native_q8_1_bytes((int) N, (int) T), cs);
+        g_sd.stage("qcur", qcur_, (uint64_t) T * NH * HD * 4, cs);
         g_mp.stamp(5, cs);
         const QsaAttnPools pools = qsa_attn_pools(st_);
         if (floor_on_ && m_floor_ != nullptr)   // KVA: the window (or every cell) from the first real draft cell on
@@ -1348,10 +1447,13 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         if (!(split_attn && qsa_decode_attn_split(qcur_, pools, ident_, step, cap_, s, attn_scratch_, (uint64_t) attn_scratch_floats_, attn_, T, cs)))
         qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
         if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
+        g_sd.stage("attn", attn_, (uint64_t) T * NH * HD * 4, cs);
         g_mp.stamp(6, cs);
         native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
+        g_sd.stage("attn32", attn32_, (uint64_t) T * NH * HD * 4, cs);
         native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
         native_mmvq(wt_o_proj, wp_o_proj, xq_, bo_, (int) (NH * HD), (int) N, T, cs);
+        g_sd.stage("bo", bo_, (uint64_t) T * N * 4, cs);
         g_mp.stamp(7, cs);
         // ---- the MLP hyper-connection (the attention write folded in)
         const bool qfuse_hc = mtp_qfuse_hc_on();
@@ -1371,6 +1473,9 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             }
             q8_mlp = fused_gr_read_multi(fa, T, xn_, cs);
         }
+        g_sd.stage("R_mlp", R_, (uint64_t) T * HC * N * 4, cs);
+        g_sd.stage("xn_mlp", xn_, (uint64_t) T * HC * N * 4, cs);
+        g_sd.stage("mixed_mlp", mixed_, (uint64_t) T * N * 4, cs);
         g_mp.stamp(8, cs);
         // ---- MoE: router, the 512 resident experts, the shared expert (on a branch beside them on CUDA), the
         // combine, the write
@@ -1434,6 +1539,9 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 native_route_resident(logits_, ids_, w_, rr_res_, T, rr_margin_, rr_lo_, rr_hi_, nullptr, cs);
             } catch (const std::exception& e) { err = std::string("mtp route-resident: ") + e.what(); return false; }
         }
+        g_sd.stage("logits", logits_, (uint64_t) T * (uint64_t) g.n_expert * 4, cs);
+        g_sd.stage("ids", ids_, (uint64_t) T * K * 4, cs);
+        g_sd.stage("w", w_, (uint64_t) T * K * 4, cs);
         g_mp.stamp(9, cs);
         if (native_experts_) {
             moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_layout_.bytes, grp_ptr_,
@@ -1448,12 +1556,14 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
                            hit_xs_, hit_scratch_, parts_, cs);
         }
+        g_sd.stage("parts", parts_, (uint64_t) T * K * N * 4, cs);
         g_mp.stamp(10, cs);
         if (branch_on) {
             if (cudaStreamWaitEvent(cs, sh_join_, 0) != cudaSuccess) { err = "mtp: the shared expert's join"; return false; }
         } else {
             shared_rows();
         }
+        g_sd.stage("shared", shared_, (uint64_t) T * N * 4, cs);
         g_mp.stamp(11, cs);
         static const bool no_multi_gr = [] {   // #783 PR-g: STRATA_NO_MULTI_GR=1 keeps the per-token GR calls
             const char* v = std::getenv("STRATA_NO_MULTI_GR");
@@ -1475,6 +1585,11 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         // its own, so doing them after the loop changes nothing)
         if (!fuse_head_gr && !no_multi_gr)
             gr_write_multi(R_, y_, inj2_, gs, R_, T, cs);
+        g_sd.stage("y", y_, (uint64_t) T * N * 4, cs);
+        g_sd.stage("inj2", inj2_, (uint64_t) T * HC * 4, cs);
+        g_sd.stage("lo", lo_, (uint64_t) T * (uint64_t) g.hc_lr * 4, cs);
+        g_sd.stage("rs", rs_, (uint64_t) T * HC * 4, cs);
+        g_sd.stage("R_out", R_, (uint64_t) T * HC * N * 4, cs);
         g_mp.stamp(12, cs);
         // ---- the final mixer and the main model's head
         bool q8_head = false;
@@ -1512,11 +1627,14 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                         sample_ + t * N, dummy_inj_, cs);
         }
         g_mp.stamp(13, cs);
+        g_sd.stage("sample", sample_, (uint64_t) T * N * 4, cs);
         if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
+        g_sd.stage("xq_head", xq_, (uint64_t) strata::kernels::native_q8_1_bytes((int) N, (int) T), cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
         native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
                     (int) nv, T, cs);
+        g_sd.stage("head", head_logits_, (uint64_t) T * (uint64_t) nv * 4, cs);
         g_mp.stamp(14, cs);
         if (coupled_rec_) {
             // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
@@ -1541,6 +1659,8 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         if (multi_block_head_ops()) row_top_prob_split(head_logits_, T, (int) nv, out_ids_, probs_, top_scratch_, cs);
         else row_top_prob(head_logits_, T, (int) nv, out_ids_, probs_, cs);
         if (sub) map_ids(out_ids_, dvocab_, T, cs);
+        g_sd.stage("out_ids", out_ids_, (uint64_t) (T + 4) * 4, cs);
+        g_sd.stage("out_probs", probs_, (uint64_t) (T + 4) * 4, cs);
         g_mp.stamp(15, cs);
     } catch (const std::exception& e) {
         err = std::string("mtp: ") + e.what();
@@ -1598,7 +1718,14 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     using namespace strata::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
     g_mp.init();   // (its allocation before the capture)
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
+    g_sd.reserve((size_t) 12 << 20);   // STRATA_MTP_STAGE_DUMP: the staging slab, before the capture
+    const bool sd_rec = g_sd.on && !g_sd.have_graph;
+    g_sd.rec = sd_rec;
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        g_sd.rec = false;
+        err = "mtp: begin capture";
+        return false;
+    }
     g_mp.base = 0;
     bool ok = true;
     // coupled: the request's chain and the penalty history's base, for this round's drafts
@@ -1626,9 +1753,12 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     }
     if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
     if (ok) g_mp.stamp(16, cs_);
+    g_sd.rec = false;
     g_mp.base = -1;
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs_);   // chain_launch: step 1's input
-    return finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err);
+    const bool done = finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err);
+    if (done && sd_rec) g_sd.have_graph = true;   // the dump nodes are in this graph (it writes the file once)
+    return done;
 }
 
 // Chain step j (1..max_t-2): one row at the cell staged in step row `max_t + j - 1`, from the previous step's
@@ -1970,6 +2100,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         if (probs) probs[last] = ((volatile float*) h_prob_)[last];
         prefetch_ple(drafts[last]);
         n = max_steps;
+        g_sd.write_once(p, a, T, tokens, drafts, probs, n);
     } else if (max_steps > 0) {
         g_dt.init();
         const bool dt = g_dt.on;
@@ -2028,6 +2159,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
+        g_sd.write_once(p, a, T, tokens, drafts, probs, n);
         if (dt) {
             float ms = 0;
             double r = 0, s = 0, gp = 0;

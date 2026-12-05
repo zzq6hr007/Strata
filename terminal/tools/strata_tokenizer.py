@@ -156,6 +156,10 @@ def pre_tokenizer_kind(pre) -> str | None:
     p = "qwen35" if pre is None or pre == "" else str(pre)
     if p == "qwen35":
         return "qwen35"
+    # Qwen4-35B-A3B (qwen4exp, tokenizer.ggml.pre "qwen4"): same 248,320-token vocab and merges as Flash-Next, so the
+    # qwen35 split rule is the one it was trained with; the bare "qwen4" label is the newer converter's name for it.
+    if p == "qwen4":
+        return "qwen35"
     if p == "qwen2":
         return "qwen2"
     if p == "ling32":

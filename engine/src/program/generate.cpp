@@ -23192,6 +23192,35 @@ int main(int argc, char** argv) {
                     ++t2_rej[a];
                     if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
                 }
+                // STRATA_MTP_TOKTRACE=<file>: one line per MTP round - the drafts, the verifier's tokens, the drafts' probabilities
+                static const char* mtp_toktrace = std::getenv("STRATA_MTP_TOKTRACE");
+                static std::FILE* mtp_tokf = mtp_toktrace != nullptr && mtp_toktrace[0] != '\0' ? std::fopen(mtp_toktrace, "w") : nullptr;
+                if (mtp_tokf != nullptr && !from_sfx && !first_window) {
+                    std::fprintf(mtp_tokf, "R %lld %d %d |", (long long) p, T_mtp, a);
+                    for (int i = 0; i < T_mtp - 1 && i < 16; ++i) std::fprintf(mtp_tokf, " %d", (int) window[(size_t) i + 1]);
+                    std::fprintf(mtp_tokf, " |");
+                    for (int i = 0; i < T_mtp && i < 16; ++i) std::fprintf(mtp_tokf, " %d", (int) outv[(size_t) i]);
+                    std::fprintf(mtp_tokf, " |");
+                    for (int i = 0; i < T_mtp - 1 && i < 8; ++i) std::fprintf(mtp_tokf, " %.4f", (double) dprob[(size_t) i]);
+                    std::fprintf(mtp_tokf, "\n");
+                    std::fflush(mtp_tokf);
+                }
+                // STRATA_MTP_DUMP_R=<file>: the first MTP round's inputs - p, T, a, outv, then T rows of (hc, n_embd) residuals
+                static const char* mtp_dumpr = std::getenv("STRATA_MTP_DUMP_R");
+                static bool mtp_dumpr_done = false;
+                if (mtp_dumpr != nullptr && mtp_dumpr[0] != '\0' && !mtp_dumpr_done && !from_sfx && !first_window) {
+                    mtp_dumpr_done = true;
+                    std::FILE* fr = std::fopen(mtp_dumpr, "wb");
+                    if (fr != nullptr) {
+                        const int64_t nf = (int64_t) T_mtp * g.hc * g.n_embd;
+                        std::vector<float> rows((size_t) nf);
+                        cudaMemcpy(rows.data(), ver.final_R_all(), (size_t) nf * sizeof(float), cudaMemcpyDeviceToHost);
+                        std::fprintf(fr, "%lld %d %d\n", (long long) p, T_mtp, a);
+                        for (int i = 0; i < T_mtp; ++i) std::fprintf(fr, "%d%c", (int) outv[(size_t) i], i + 1 < T_mtp ? ' ' : '\n');
+                        std::fwrite(rows.data(), sizeof(float), (size_t) nf, fr);
+                        std::fclose(fr);
+                    }
+                }
                 const Clock::time_point tw1 = Clock::now();
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;

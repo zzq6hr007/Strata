@@ -6,6 +6,7 @@
 // Ported from MIT Strata-rdna3 with CU-count-safe persistent fusion gating and WDDM-safe wall_clock64() spin guards
 // (rdna3_wddm_guard.hpp), operating directly on 0.2.18 FusedGrArgs (BF16 and s_down/s_up per-32 FP32-scale int8).
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/rdna3_wddm_guard.hpp"
@@ -26,12 +27,23 @@ void rdna_gr_init();
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
 namespace {
 
-constexpr int N = 2560, HC = 4, D = N * HC, LR = 320, PR = LR + HC;
+// The artifact's geometry (never a fixed 2560/320: q4_lite is 2048/256, and the drafter's BF16 reads land here whenever
+// HIP_FAST_DEC is on - a hardcoded Flash-Next shape normalized the wrong slices and poisoned every draft).
+constexpr int N = (int) strata::core::kCompiledGeometry.n_embd;
+constexpr int HC = (int) strata::core::kCompiledGeometry.hc;
+constexpr int D = N * HC;
+constexpr int LR = (int) strata::core::kCompiledGeometry.hc_lr;
+constexpr int PR = LR + HC;
 constexpr int H = N / 2;
 constexpr int TH = 256, WV = TH / 32;
 constexpr int HQ = H / 8 / 32;
 constexpr int UC = 16;
 constexpr int UB = N / UC;
+constexpr int UROW = LR / 32;   // uint4 chunks per up row (bf16) / half2 chunks with scales (q8)
+static_assert(N == strata::core::kCompiledGeometry.n_embd && HC == strata::core::kCompiledGeometry.hc &&
+              LR == strata::core::kCompiledGeometry.hc_lr, "rdna_gr is compiled for core/geometry.hpp");
+static_assert(N % UC == 0 && H % 32 == 0 && H % 4 == 0 && LR % 32 == 0 && LR % (2 * WV) == 0,
+              "rdna_gr: geometry must divide the Wave32 tiles");
 
 unsigned* g_gr_bar[64] = {};
 int g_gr_can_fuse[64] = {};   // 0 unknown, 1 no, 2 yes
@@ -375,22 +387,22 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     const int t = threadIdx.x;
     const int rr = t >> 2, q = t & 3;
     const int c = rr / UC, dd = rr - c * UC, d = bx * UC + dd, i = c * N + d;
-    uint4 w[10];
-    uint2 w8[10];
-    float d8[10];
+    uint4 w[UROW];
+    uint2 w8[UROW];
+    float d8[UROW];
     if constexpr (Q8) {
         const int8_t* qu = reinterpret_cast<const int8_t*>(m.a[0].w_up);
         const float* su = m.a[0].s_up;
         const uint2* w2 = reinterpret_cast<const uint2*>(qu + (size_t) i * LR);
 #pragma unroll
-        for (int u = 0; u < 10; ++u) {
+        for (int u = 0; u < UROW; ++u) {
             w8[u] = ntload2(w2 + q + 4 * u);
             d8[u] = su[(size_t) i * (LR / 32) + ((q + 4 * u) >> 2)];
         }
     } else {
         const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
 #pragma unroll
-        for (int u = 0; u < 10; ++u) w[u] = ntload(w4 + q + 4 * u);
+        for (int u = 0; u < UROW; ++u) w[u] = ntload(w4 + q + 4 * u);
     }
     float rv[T], wn = m.a[0].w_norm[i];
 #pragma unroll
@@ -430,7 +442,7 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     for (int k = 0; k < T; ++k) {
         float a = 0.0f;
 #pragma unroll
-        for (int u = 0; u < 10; ++u) {
+        for (int u = 0; u < UROW; ++u) {
             const int j = (q + 4 * u) * 8;
             if constexpr (A8) a = fmaf(d8[u] * lod[k][j >> 5], (float) dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
             else if constexpr (Q8) a = dot8q(w8[u], d8[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
